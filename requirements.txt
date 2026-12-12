@@ -4,4 +4,4 @@ python-multipart
 numpy
 opencv-python-headless
 scikit-image
-scikit-learn
+scikit-learn==1.9.1
