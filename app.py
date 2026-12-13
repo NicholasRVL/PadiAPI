@@ -19,7 +19,7 @@ from skimage.feature import (
 # LOAD MODEL DARI KAGGLE
 # =====================================
 
-MODEL_PATH = Path(__file__).parent / "padi_svm_bundle.pkl"
+MODEL_PATH = Path(__file__).parent / "padi_svm_bundle2.pkl"
 
 with open(MODEL_PATH, "rb") as f:
     bundle = pickle.load(f)
