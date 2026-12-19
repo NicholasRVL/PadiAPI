@@ -38,7 +38,7 @@ else:
     # Prioritaskan nama file yang kamu upload sekarang
     candidates = [
         BASE_DIR / "padi_svm_bundle.pkl",
-        BASE_DIR / "padi_svm_bundle2.pkl"
+        BASE_DIR / "padi_svm_bundle3.pkl"
     ]
 
     MODEL_PATH = next(
