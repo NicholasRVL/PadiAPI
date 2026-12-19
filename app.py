@@ -1,167 +1,190 @@
-
-import os
 import logging
+import os
+import pickle
 import traceback
 from pathlib import Path
-import pickle
+from typing import Any
 
 import cv2
 import numpy as np
-
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from skimage.feature import graycomatrix, graycoprops, local_binary_pattern
 
-from skimage.feature import (
-    graycomatrix,
-    graycoprops,
-    local_binary_pattern
-)
-
-
-# =====================================================
 # CONFIGURATION
-# =====================================================
 
 logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("rice-api")
+logger = logging.getLogger("padi-api")
 
 BASE_DIR = Path(__file__).resolve().parent
-
-# Bisa diatur melalui environment variable MODEL_PATH
-configured_model_path = os.getenv("MODEL_PATH")
-
-if configured_model_path:
-    MODEL_PATH = Path(configured_model_path)
-    if not MODEL_PATH.is_absolute():
-        MODEL_PATH = BASE_DIR / MODEL_PATH
-else:
-    # Prioritaskan nama file yang kamu upload sekarang
-    candidates = [
-        BASE_DIR / "padi_svm_bundle.pkl",
-        BASE_DIR / "padi_svm_bundle3.pkl"
-    ]
-
-    MODEL_PATH = next(
-        (p for p in candidates if p.is_file()),
-        candidates[0]
-    )
-
 MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 
-EXPECTED_FEATURES = 70
+# Bisa diatur pada Vercel > Project > Settings > Environment Variables.
+# Contoh: MODEL_PATH=padi_svm_bundle.pkl
+MODEL_PATH_ENV = os.getenv("MODEL_PATH")
 
+if MODEL_PATH_ENV:
+    candidate = Path(MODEL_PATH_ENV)
+    MODEL_PATH = candidate if candidate.is_absolute() else BASE_DIR / candidate
+else:
+    # Nama file hasil export pada cell 49 notebook terbaru.
+    MODEL_PATH = BASE_DIR / "padi_svm_bundle.pkl"
 
-# =====================================================
-# LOAD MODEL
-# =====================================================
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 
-def load_model_bundle():
+# Parameter preprocessing/fitur yang digunakan notebook.
+GLCM_DISTANCES = [1, 2, 4]
+GLCM_ANGLES = [0, np.pi / 4, np.pi / 2, 3 * np.pi / 4]
+LBP_P = 8
+LBP_R = 1
 
-    if not MODEL_PATH.is_file():
+# MODEL LOADER
+
+def load_model_bundle(model_path: Path) -> dict[str, Any]:
+    if not model_path.is_file():
         raise FileNotFoundError(
-            f"Model file not found: {MODEL_PATH}"
+            f"File model tidak ditemukan: {model_path}. "
+            "Pastikan padi_svm_bundle.pkl hasil export notebook "
+            "berada satu folder dengan app.py dan ikut di-push ke GitHub."
         )
 
-    logger.info("Loading model: %s", MODEL_PATH)
+    logger.info("Loading model from: %s", model_path)
 
-    with open(MODEL_PATH, "rb") as f:
-        loaded_bundle = pickle.load(f)
+    # Hanya load pickle dari file model milik sendiri/tepercaya.
+    with model_path.open("rb") as file:
+        bundle = pickle.load(file)
 
-    required_keys = [
+    required_bundle_keys = {
         "model",
         "scaler",
         "feature_names",
+        "glcm_props",
+        "n_features",
         "classes",
         "image_size",
         "C",
         "gamma",
-        "model_type"
-    ]
+        "model_type",
+    }
 
-    for key in required_keys:
-        if key not in loaded_bundle:
-            raise ValueError(
-                f"Missing bundle key: {key}"
-            )
+    missing_keys = required_bundle_keys.difference(bundle.keys())
+    if missing_keys:
+        raise ValueError(
+            f"Format bundle tidak sesuai notebook terbaru. "
+            f"Key yang hilang: {sorted(missing_keys)}"
+        )
 
-    model_data = loaded_bundle["model"]
-    scaler_data = loaded_bundle["scaler"]
+    model_data = bundle["model"]
+    scaler = bundle["scaler"]
+    glcm_props = list(bundle["glcm_props"])
+    n_features = int(bundle["n_features"])
+    class_names = list(bundle["classes"])
 
     if not isinstance(model_data, dict):
-        raise TypeError(
-            "Model must be a dictionary containing "
-            "classes, gamma, C, and models."
+        raise TypeError("Isi bundle['model'] harus berupa dictionary.")
+
+    required_model_keys = {"classes", "gamma", "C", "models"}
+    missing_model_keys = required_model_keys.difference(model_data.keys())
+    if missing_model_keys:
+        raise ValueError(
+            f"Struktur model manual SVM tidak lengkap: {sorted(missing_model_keys)}"
         )
 
-    for key in ["classes", "gamma", "C", "models"]:
-        if key not in model_data:
+    if not glcm_props:
+        raise ValueError("glcm_props kosong. Periksa hasil seleksi GLCM di notebook.")
+
+    allowed_glcm_props = {"contrast", "correlation", "energy", "homogeneity"}
+    invalid_props = set(glcm_props).difference(allowed_glcm_props)
+    if invalid_props:
+        raise ValueError(f"Properti GLCM tidak dikenal: {sorted(invalid_props)}")
+
+    # Notebook: HSV 30 + GLCM 6 per properti terpilih + LBP 10.
+    calculated_feature_count = 30 + (6 * len(glcm_props)) + 10
+
+    if n_features != calculated_feature_count:
+        raise ValueError(
+            f"Jumlah fitur dalam bundle tidak konsisten. "
+            f"Bundle={n_features}, berdasarkan glcm_props={calculated_feature_count}."
+        )
+
+    if not hasattr(scaler, "n_features_in_"):
+        raise ValueError("Scaler dalam bundle tidak memiliki n_features_in_.")
+
+    if int(scaler.n_features_in_) != n_features:
+        raise ValueError(
+            f"Scaler mengharapkan {scaler.n_features_in_} fitur, "
+            f"tetapi bundle menyatakan {n_features}."
+        )
+
+    model_classes = np.asarray(model_data["classes"])
+    expected_classifier_count = len(model_classes) * (len(model_classes) - 1) // 2
+
+    if len(class_names) != len(model_classes):
+        raise ValueError(
+            "Jumlah nama kelas pada bundle tidak sama dengan jumlah kelas model."
+        )
+
+    if len(model_data["models"]) != expected_classifier_count:
+        raise ValueError(
+            f"Jumlah classifier OVO tidak sesuai. "
+            f"Diharapkan {expected_classifier_count}, "
+            f"ditemukan {len(model_data['models'])}."
+        )
+
+    # Pastikan support vector sesuai dimensi fitur model.
+    for index, classifier in enumerate(model_data["models"]):
+        for key in ("class_i", "class_j", "support_vectors", "dual_coef", "bias"):
+            if key not in classifier:
+                raise ValueError(
+                    f"Key '{key}' tidak ditemukan pada classifier OVO ke-{index}."
+                )
+
+        support_vectors = np.asarray(classifier["support_vectors"])
+        dual_coef = np.asarray(classifier["dual_coef"]).reshape(-1)
+
+        if support_vectors.ndim != 2 or support_vectors.shape[1] != n_features:
             raise ValueError(
-                f"Missing model key: {key}"
+                f"Dimensi support vector classifier {index} salah: "
+                f"{support_vectors.shape}; seharusnya (*, {n_features})."
             )
 
-    if scaler_data.n_features_in_ != EXPECTED_FEATURES:
-        raise ValueError(
-            f"Scaler expects {scaler_data.n_features_in_} "
-            f"features, expected {EXPECTED_FEATURES}."
-        )
-
-    if len(loaded_bundle["classes"]) != len(model_data["classes"]):
-        raise ValueError(
-            "Number of class names does not match model classes."
-        )
-
-    if len(model_data["models"]) != 6:
-        raise ValueError(
-            f"Expected 6 OVO classifiers, "
-            f"got {len(model_data['models'])}."
-        )
-
-    for i, clf in enumerate(model_data["models"]):
-
-        sv = np.asarray(
-            clf["support_vectors"]
-        )
-
-        dual = np.asarray(
-            clf["dual_coef"]
-        ).reshape(-1)
-
-        if sv.ndim != 2 or sv.shape[1] != EXPECTED_FEATURES:
+        if support_vectors.shape[0] != dual_coef.size:
             raise ValueError(
-                f"Invalid support vectors in classifier {i}: "
-                f"{sv.shape}"
+                f"Jumlah support vector dan dual coefficient tidak cocok "
+                f"pada classifier {index}."
             )
 
-        if sv.shape[0] != dual.size:
-            raise ValueError(
-                f"Support vector and dual coefficient mismatch "
-                f"in classifier {i}."
-            )
+    bundle["_glcm_props_runtime"] = glcm_props
 
     logger.info("Model loaded successfully.")
-    logger.info("Classes: %s", loaded_bundle["classes"])
-    logger.info("Image size: %s", loaded_bundle["image_size"])
-    logger.info("Feature count: %s", scaler_data.n_features_in_)
+    logger.info("Model type: %s", bundle["model_type"])
+    logger.info("Classes: %s", class_names)
+    logger.info("GLCM properties selected: %s", glcm_props)
+    logger.info("Total features: %s", n_features)
+    logger.info("Image size: %s", bundle["image_size"])
+    logger.info("OVO classifiers: %s", len(model_data["models"]))
 
-    return loaded_bundle
+    return bundle
 
 
-bundle = load_model_bundle()
+bundle = load_model_bundle(MODEL_PATH)
 
 model = bundle["model"]
 scaler = bundle["scaler"]
-class_names = bundle["classes"]
-image_size = int(bundle["image_size"])
+class_names = list(bundle["classes"])
+glcm_props = bundle["_glcm_props_runtime"]
+EXPECTED_FEATURES = int(bundle["n_features"])
+IMAGE_SIZE = int(bundle["image_size"])
 
-
-# =====================================================
-# FASTAPI APPLICATION
-# =====================================================
+# FASTAPI
 
 app = FastAPI(
     title="Rice Leaf Disease Classification API",
-    description="Rice leaf disease classification using Manual RBF SVM OVO",
-    version="1.0.0"
+    description=(
+        "Klasifikasi penyakit daun padi menggunakan HSV, GLCM, LBP, "
+        "StandardScaler, dan Manual RBF SVM One-vs-One."
+    ),
+    version="2.0.0",
 )
 
 app.add_middleware(
@@ -169,574 +192,430 @@ app.add_middleware(
     allow_origins=["*"],
     allow_credentials=False,
     allow_methods=["*"],
-    allow_headers=["*"]
+    allow_headers=["*"],
 )
 
+# IMAGE CONVERSION / PREPROCESSING
+# Mengikuti notebook:
+# BGR image -> RGB -> resize 128x128 -> float32 / 255.
 
-# =====================================================
-# IMAGE PREPROCESSING
-# =====================================================
+def to_uint8_rgb(image: np.ndarray) -> np.ndarray:
+    """
+    Sama dengan helper to_uint8_rgb pada notebook.
+    Menerima citra RGB uint8 atau float 0..1.
+    """
+    if image.dtype != np.uint8:
+        image = np.asarray(image)
 
-def preprocess_image(contents):
+        if image.size and float(np.max(image)) <= 1.0:
+            image = image * 255.0
 
+        image = np.clip(image, 0, 255).astype(np.uint8)
+
+    return image
+
+
+def preprocess_image(contents: bytes) -> np.ndarray:
     if not contents:
-        raise ValueError("Uploaded file is empty.")
+        raise ValueError("File gambar kosong.")
 
-    image_array = np.frombuffer(
-        contents,
-        dtype=np.uint8
-    )
+    image_array = np.frombuffer(contents, dtype=np.uint8)
+    image = cv2.imdecode(image_array, cv2.IMREAD_COLOR)
 
-    img = cv2.imdecode(
-        image_array,
-        cv2.IMREAD_COLOR
-    )
+    if image is None:
+        raise ValueError("Gambar tidak dapat dibaca. Gunakan JPG, PNG, atau WEBP.")
 
-    if img is None:
-        raise ValueError(
-            "Invalid image. Please upload JPG, PNG, or WEBP."
-        )
+    # Sama dengan preprocessing notebook: BGR -> RGB.
+    image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
-    # BGR -> RGB
-    img = cv2.cvtColor(
-        img,
-        cv2.COLOR_BGR2RGB
-    )
+    # Sama dengan IMG_SIZE pada notebook.
+    image = cv2.resize(image, (IMAGE_SIZE, IMAGE_SIZE))
 
-    # Resize exactly as training preprocessing
-    img = cv2.resize(
-        img,
-        (image_size, image_size),
-        interpolation=cv2.INTER_LINEAR
-    )
+    # Sama dengan normalisasi pada notebook.
+    image = image.astype("float32") / 255.0
 
-    return img
+    return image
 
 
-# =====================================================
 # HSV FEATURE EXTRACTION
-# =====================================================
+# 30 fitur:
+# - 3 channel x mean/std = 6
+# - 3 channel x 8 histogram bin = 24
 
-def extract_hsv_features(img):
-
-    hsv = cv2.cvtColor(
-        img,
-        cv2.COLOR_RGB2HSV
-    )
+def extract_hsv_features(image: np.ndarray) -> np.ndarray:
+    # Notebook memanggil extract_hsv_features pada citra uint8 RGB.
+    image_uint8 = to_uint8_rgb(image)
+    hsv = cv2.cvtColor(image_uint8, cv2.COLOR_RGB2HSV)
 
     features = []
 
-    # Mean and standard deviation
     for channel in range(3):
-
         channel_data = hsv[:, :, channel]
+        features.append(np.mean(channel_data))
+        features.append(np.std(channel_data))
 
-        features.append(
-            np.mean(channel_data)
-        )
-
-        features.append(
-            np.std(channel_data)
-        )
-
-    # Histogram
     for channel in range(3):
-
-        hist_range = (
-            [0, 180]
-            if channel == 0
-            else [0, 256]
-        )
+        hist_range = [0, 180] if channel == 0 else [0, 256]
 
         hist = cv2.calcHist(
             [hsv],
             [channel],
             None,
             [8],
-            hist_range
+            hist_range,
         )
 
         hist = hist.flatten()
-
-        hist = hist / (
-            hist.sum() + 1e-8
-        )
-
+        hist = hist / (hist.sum() + 1e-8)
         features.extend(hist)
 
-    return np.asarray(
-        features,
-        dtype=np.float32
-    )
+    return np.asarray(features, dtype=np.float32)
 
-
-# =====================================================
 # GLCM FEATURE EXTRACTION
-# =====================================================
+# Setiap properti menghasilkan 6 fitur:
+# 3 jarak x (mean 4 sudut, std 4 sudut).
+# Properti yang digunakan dibaca dari bundle hasil notebook.
 
-def extract_glcm_features(img):
-
-    gray = cv2.cvtColor(
-        img,
-        cv2.COLOR_RGB2GRAY
-    )
-
-    # Quantization: 256 -> 32 levels
-    gray_quantized = (
-        gray // 8
-    ).astype(np.uint8)
-
-    distances = [1, 2, 4]
-
-    angles = [
-        0,
-        np.pi / 4,
-        np.pi / 2,
-        3 * np.pi / 4
-    ]
+def extract_glcm_by_prop(image: np.ndarray) -> dict[str, np.ndarray]:
+    image_uint8 = to_uint8_rgb(image)
+    gray = cv2.cvtColor(image_uint8, cv2.COLOR_RGB2GRAY)
+    gray_quantized = (gray // 8).astype(np.uint8)
 
     glcm = graycomatrix(
         gray_quantized,
-        distances=distances,
-        angles=angles,
+        distances=GLCM_DISTANCES,
+        angles=GLCM_ANGLES,
         levels=32,
         symmetric=True,
-        normed=True
+        normed=True,
     )
 
-    properties = [
-        "contrast",
-        "homogeneity",
-        "dissimilarity",
-        "correlation",
-        "ASM"
-    ]
+    output = {}
 
-    features = []
+    for prop in glcm_props:
+        values = graycoprops(glcm, prop)
 
-    for prop in properties:
+        # values berbentuk (3 jarak, 4 sudut).
+        # Susunan sama dengan notebook:
+        # mean dan std untuk tiap jarak.
+        output[prop] = np.column_stack(
+            [values.mean(axis=1), values.std(axis=1)]
+        ).ravel().astype(np.float32)
 
-        values = graycoprops(
-            glcm,
-            prop
-        )
+    return output
 
-        for distance_index in range(
-            len(distances)
-        ):
-
-            angle_values = values[
-                distance_index, :
-            ]
-
-            features.append(
-                np.mean(angle_values)
-            )
-
-            features.append(
-                np.std(angle_values)
-            )
-
-    return np.asarray(
-        features,
-        dtype=np.float32
-    )
-
-
-# =====================================================
 # LBP FEATURE EXTRACTION
-# =====================================================
+# P=8, R=1, uniform, histogram 10 bin.
 
-def extract_lbp_features(img):
+def extract_lbp_features(image: np.ndarray) -> np.ndarray:
+    image_uint8 = to_uint8_rgb(image)
+    gray = cv2.cvtColor(image_uint8, cv2.COLOR_RGB2GRAY)
 
-    P = 8
-    R = 1
-
-    gray = cv2.cvtColor(
-        img,
-        cv2.COLOR_RGB2GRAY
-    )
-
-    lbp_img = local_binary_pattern(
+    lbp_image = local_binary_pattern(
         gray,
-        P,
-        R,
-        method="uniform"
+        LBP_P,
+        LBP_R,
+        method="uniform",
     )
 
-    n_bins = P + 2
+    n_bins = LBP_P + 2
 
-    hist, _ = np.histogram(
-        lbp_img.ravel(),
-        bins=np.arange(
-            0,
-            n_bins + 1
-        ),
-        range=(0, n_bins)
+    histogram, _ = np.histogram(
+        lbp_image.ravel(),
+        bins=np.arange(0, n_bins + 1),
+        range=(0, n_bins),
     )
 
-    hist = hist.astype(
-        np.float32
-    )
+    histogram = histogram.astype(np.float32)
+    histogram = histogram / (histogram.sum() + 1e-8)
 
-    hist = hist / (
-        hist.sum() + 1e-8
-    )
+    return histogram
 
-    return hist
+# FEATURE COMBINATION
+# Urutan HARUS sama dengan notebook:
+# HSV -> setiap GLCM property terpilih -> LBP.
 
+def extract_combined_features(image: np.ndarray) -> np.ndarray:
+    hsv_features = extract_hsv_features(image)
+    glcm_features = extract_glcm_by_prop(image)
+    lbp_features = extract_lbp_features(image)
 
-# =====================================================
-# COMBINE FEATURES
-# =====================================================
-
-def extract_combined_features(img):
-
-    hsv_features = extract_hsv_features(img)
-
-    glcm_features = extract_glcm_features(img)
-
-    lbp_features = extract_lbp_features(img)
-
-    combined = np.concatenate([
-        hsv_features,
-        glcm_features,
-        lbp_features
-    ])
-
-    combined = combined.astype(
-        np.float32
-    )
+    combined = np.concatenate(
+        [hsv_features]
+        + [glcm_features[prop] for prop in glcm_props]
+        + [lbp_features]
+    ).astype(np.float32)
 
     if combined.shape[0] != EXPECTED_FEATURES:
         raise ValueError(
-            f"Feature extraction mismatch: "
-            f"Expected {EXPECTED_FEATURES}, "
-            f"got {combined.shape[0]}"
+            f"Jumlah fitur hasil ekstraksi tidak cocok. "
+            f"Model membutuhkan {EXPECTED_FEATURES}, "
+            f"API menghasilkan {combined.shape[0]}."
         )
 
     return combined.reshape(1, -1)
 
+# RBF KERNEL
+# Disamakan dengan fungsi rbf_kernel pada notebook.
 
-# =====================================================
+def rbf_kernel(X1: np.ndarray, X2: np.ndarray, gamma: float) -> np.ndarray:
+    X1 = np.asarray(X1, dtype=np.float32)
+    X2 = np.asarray(X2, dtype=np.float32)
+
+    norm1 = np.sum(X1 * X1, axis=1).reshape(-1, 1)
+    norm2 = np.sum(X2 * X2, axis=1).reshape(1, -1)
+
+    distance = norm1 + norm2 - 2.0 * (X1 @ X2.T)
+    np.maximum(distance, 0, out=distance)
+
+    return np.exp(-gamma * distance).astype(np.float32)
+
+
+# OVO DECISION / TIE BREAKING
+# Disalin mengikuti aturan ovo_decide pada notebook.
+
+def ovo_decide(
+    votes: np.ndarray,
+    duel: dict,
+    margin: np.ndarray,
+) -> tuple[int, str]:
+    tied = np.where(votes == votes.max())[0]
+
+    if len(tied) == 1:
+        return int(tied[0]), "suara terbanyak"
+
+    if len(tied) == 2:
+        a, b = sorted(tied)
+        return int(duel[(a, b)]), "seri 2 kelas -> hasil duel langsung"
+
+    wins = {int(class_index): 0 for class_index in tied}
+
+    for (i, j), winner in duel.items():
+        if i in wins and j in wins:
+            wins[winner] += 1
+
+    top = max(wins.values())
+    best = [class_index for class_index in wins if wins[class_index] == top]
+
+    if len(best) == 1:
+        return (
+            int(best[0]),
+            "seri 3+ kelas -> menang terbanyak antar kelas yang seri",
+        )
+
+    winner = max(best, key=lambda class_index: margin[class_index])
+    return int(winner), "masih seri -> margin total terbesar"
+
 # MANUAL RBF SVM OVO PREDICTION
-# =====================================================
+# Logika prediksi mengikuti predict_rbf_ovo pada notebook.
 
-def predict_rbf_ovo_with_percentage(
-    model_data,
-    X
-):
+def predict_rbf_ovo(model_data: dict, X: np.ndarray) -> tuple[np.ndarray, list]:
+    X = np.asarray(X, dtype=np.float32)
 
-    X = np.asarray(
-        X,
-        dtype=np.float64
-    )
-
-    if X.ndim != 2 or X.shape[0] != 1:
+    if X.ndim != 2 or X.shape[1] != EXPECTED_FEATURES:
         raise ValueError(
-            f"Expected one sample, got {X.shape}"
+            f"Input prediksi harus berbentuk (n_samples, {EXPECTED_FEATURES}), "
+            f"diterima {X.shape}."
         )
 
-    classes = np.asarray(
-        model_data["classes"]
-    )
+    classes = np.asarray(model_data["classes"])
+    number_of_classes = len(classes)
+    gamma = float(model_data["gamma"])
 
-    gamma = float(
-        model_data["gamma"]
-    )
+    class_index = {class_value: index for index, class_value in enumerate(classes)}
 
-    votes = np.zeros(
-        len(classes),
-        dtype=np.int32
-    )
+    predictions = []
+    traces = []
 
-    tie_scores = np.zeros(
-        len(classes),
-        dtype=np.float64
-    )
+    for sample in X:
+        sample = sample.reshape(1, -1)
 
-    classifiers = model_data["models"]
+        votes = np.zeros(number_of_classes, dtype=int)
+        margin = np.zeros(number_of_classes, dtype=np.float64)
+        duel = {}
 
-    for clf in classifiers:
+        for classifier in model_data["models"]:
+            i = class_index[classifier["class_i"]]
+            j = class_index[classifier["class_j"]]
 
-        sv = np.asarray(
-            clf["support_vectors"],
-            dtype=np.float64
-        )
-
-        dual_coef = np.asarray(
-            clf["dual_coef"],
-            dtype=np.float64
-        ).reshape(-1)
-
-        bias = float(
-            clf["bias"]
-        )
-
-        # Squared Euclidean distance
-        distances = (
-            np.sum(X * X, axis=1).reshape(-1, 1)
-            +
-            np.sum(sv * sv, axis=1).reshape(1, -1)
-            -
-            2.0 * (X @ sv.T)
-        )
-
-        np.maximum(
-            distances,
-            0,
-            out=distances
-        )
-
-        # RBF kernel
-        kernel = np.exp(
-            -gamma * distances
-        )
-
-        # Decision function
-        decision = float(
-            (kernel @ dual_coef).item()
-            + bias
-        )
-
-        idx_i = np.where(
-            classes == clf["class_i"]
-        )[0]
-
-        idx_j = np.where(
-            classes == clf["class_j"]
-        )[0]
-
-        if len(idx_i) != 1 or len(idx_j) != 1:
-            raise ValueError(
-                "Classifier contains unknown class index."
+            kernel = rbf_kernel(
+                sample,
+                classifier["support_vectors"],
+                gamma,
             )
 
-        idx_i = int(idx_i[0])
-        idx_j = int(idx_j[0])
+            decision = (
+                kernel @ np.asarray(classifier["dual_coef"], dtype=np.float32)
+                + float(classifier["bias"])
+            ).item()
 
-        # Preserve the exported OVO voting convention:
-        # positive decision -> class_j
-        # negative decision -> class_i
+            # Sesuai notebook:
+            # decision >= 0 memilih class_j, selain itu class_i.
+            winner = j if decision >= 0 else i
 
-        if decision >= 0:
-            votes[idx_j] += 1
-        else:
-            votes[idx_i] += 1
+            votes[winner] += 1
+            duel[(i, j)] = winner
 
-        tie_scores[idx_j] += decision
-        tie_scores[idx_i] -= decision
+            margin[j] += decision
+            margin[i] -= decision
 
-    total_votes = len(classifiers)
+        winner_index, rule = ovo_decide(votes, duel, margin)
 
-    percentages = (
-        votes.astype(np.float64)
-        / total_votes
-        * 100.0
-    )
+        # Notebook mengembalikan label encoded, bukan posisi array.
+        predictions.append(classes[winner_index])
 
-    # Tie-breaking
-    scores = votes.astype(
-        np.float64
-    ) + (
-        tie_scores /
-        (
-            np.max(np.abs(tie_scores))
-            + 1e-12
+        traces.append(
+            {
+                "votes": votes.copy(),
+                "margin": margin.copy(),
+                "rule": rule,
+            }
         )
-    ) * 1e-6
 
-    winner_idx = int(
-        np.argmax(scores)
-    )
+    return np.asarray(predictions), traces
 
-    return {
-        "class_index": int(
-            classes[winner_idx]
-        ),
+# CLASS LABEL MAPPING
+# Model notebook memakai LabelEncoder.
+# Bundle["classes"] menyimpan nama kelas dalam urutan encoder.
 
-        "votes": int(
-            votes[winner_idx]
-        ),
+def get_class_name(encoded_label: Any) -> str:
+    try:
+        encoded_index = int(encoded_label)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"Label hasil model bukan integer LabelEncoder: {encoded_label!r}"
+        )
 
-        "total_votes": int(
-            total_votes
-        ),
+    if encoded_index < 0 or encoded_index >= len(class_names):
+        raise ValueError(
+            f"Label hasil model di luar rentang kelas: {encoded_index}"
+        )
 
-        "voting_percentage": round(
-            float(percentages[winner_idx]),
-            2
-        ),
+    return str(class_names[encoded_index])
 
-        "class_percentages": {
-            str(classes[i]): round(
-                float(percentages[i]),
-                2
-            )
-            for i in range(len(classes))
-        }
-    }
-
-
-# =====================================================
-# HOME ENDPOINT
-# =====================================================
+# API ENDPOINTS
 
 @app.get("/")
 def home():
-
     return {
         "message": "Rice Leaf Disease API is running",
         "status": "success",
         "model": bundle["model_type"],
         "classes": class_names,
-        "features": bundle["feature_names"],
-        "total_features": scaler.n_features_in_,
-        "image_size": image_size
+        "feature_names": bundle["feature_names"],
+        "glcm_properties": glcm_props,
+        "total_features": EXPECTED_FEATURES,
+        "image_size": IMAGE_SIZE,
+        "algorithm": "Manual RBF SVM One-vs-One (SMO)",
     }
 
-
-# =====================================================
-# HEALTH ENDPOINT
-# =====================================================
 
 @app.get("/health")
 def health():
-
     return {
         "status": "healthy",
         "model_loaded": True,
-        "model_type": bundle["model_type"]
+        "model_type": bundle["model_type"],
+        "total_features": EXPECTED_FEATURES,
     }
 
 
-# =====================================================
-# PREDICTION ENDPOINT
-# =====================================================
-
 @app.post("/predict")
 async def predict(file: UploadFile = File(...)):
-
     try:
+        filename = file.filename or ""
+        extension = Path(filename).suffix.lower()
 
-        logger.info(
-            "Prediction request: %s",
-            file.filename
-        )
-
-        # Validate extension
-        allowed_extensions = {
-            ".jpg",
-            ".jpeg",
-            ".png",
-            ".webp"
-        }
-
-        extension = Path(
-            file.filename or ""
-        ).suffix.lower()
-
-        if extension not in allowed_extensions:
+        if extension not in IMAGE_EXTENSIONS:
             raise HTTPException(
                 status_code=400,
-                detail="Only JPG, JPEG, PNG, and WEBP are supported."
+                detail="Format gambar harus JPG, JPEG, PNG, atau WEBP.",
             )
 
-        # Read file
-        contents = await file.read(
-            MAX_FILE_SIZE + 1
-        )
+        contents = await file.read(MAX_FILE_SIZE + 1)
 
         if len(contents) > MAX_FILE_SIZE:
             raise HTTPException(
                 status_code=413,
-                detail="Image size exceeds 10 MB."
+                detail="Ukuran gambar melebihi batas 10 MB.",
             )
 
         if not contents:
             raise HTTPException(
                 status_code=400,
-                detail="Uploaded image is empty."
+                detail="File gambar kosong.",
             )
 
-        # Preprocessing
-        img = preprocess_image(
-            contents
-        )
+        logger.info("Prediction request received: %s", filename)
 
-        logger.info(
-            "Image preprocessed: %s",
-            img.shape
-        )
+        # 1. Preprocessing
+        image = preprocess_image(contents)
+        logger.info("Preprocessed image shape: %s", image.shape)
 
-        # Feature extraction
-        features = extract_combined_features(
-            img
-        )
+        # 2. Feature extraction
+        features = extract_combined_features(image)
+        logger.info("Extracted feature shape: %s", features.shape)
 
-        logger.info(
-            "Extracted features: %s",
-            features.shape
-        )
-
-        # Scaling
-        scaled_features = scaler.transform(
-            features
-        ).astype(np.float64)
+        # 3. Scaling menggunakan scaler hasil training.
+        scaled_features = scaler.transform(features).astype(np.float32)
 
         if not np.isfinite(scaled_features).all():
-            raise ValueError(
-                "Scaled features contain NaN or infinity."
-            )
+            raise ValueError("Hasil StandardScaler mengandung NaN atau infinity.")
 
-        # Prediction
-        result = predict_rbf_ovo_with_percentage(
-            model,
-            scaled_features
+        # 4. Manual RBF SVM OVO prediction.
+        encoded_predictions, traces = predict_rbf_ovo(model, scaled_features)
+        encoded_prediction = encoded_predictions[0]
+        prediction_name = get_class_name(encoded_prediction)
+
+        trace = traces[0]
+        votes = trace["votes"]
+        total_votes = int(len(model["models"]))
+
+        class_percentages = {
+            str(class_names[index]): round(
+                float(votes[index] / total_votes * 100.0), 2
+            )
+            for index in range(len(class_names))
+        }
+
+        winning_index = int(encoded_prediction)
+        winning_votes = int(votes[winning_index])
+        voting_percentage = round(
+            float(winning_votes / total_votes * 100.0), 2
         )
 
-        predicted_index = result["class_index"]
-
-        if not 0 <= predicted_index < len(class_names):
-            raise ValueError(
-                f"Invalid predicted class index: {predicted_index}"
-            )
-
-        prediction = class_names[
-            predicted_index
-        ]
-
         logger.info(
-            "Prediction successful: %s",
-            prediction
+            "Prediction successful: %s | votes=%s/%s | rule=%s",
+            prediction_name,
+            winning_votes,
+            total_votes,
+            trace["rule"],
         )
 
         return {
             "status": "success",
-            "prediction": prediction,
-            **result,
-            "feature_names": bundle["feature_names"]
+            "prediction": prediction_name,
+            "class_index": int(encoded_prediction),
+            "votes": winning_votes,
+            "total_votes": total_votes,
+            "voting_percentage": voting_percentage,
+            "class_percentages": class_percentages,
+            "voting_rule": trace["rule"],
+            "feature_names": bundle["feature_names"],
+            "total_features": EXPECTED_FEATURES,
         }
 
     except HTTPException:
         raise
 
-    except Exception as e:
-
-        logger.error(
-            "Prediction failed: %s",
-            str(e)
-        )
-
-        logger.error(
-            traceback.format_exc()
-        )
+    except Exception as error:
+        logger.error("Prediction failed: %s", str(error))
+        logger.error(traceback.format_exc())
 
         raise HTTPException(
             status_code=500,
-            detail=f"Prediction failed: {str(e)}"
+            detail=f"Prediction failed: {str(error)}",
         )
 
     finally:
-
         await file.close()
